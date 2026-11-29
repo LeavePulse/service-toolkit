@@ -59,10 +59,16 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ci-default]
     timeout-minutes: 15
 
     steps:
+      # A self-hosted runner keeps its workspace, and nothing here checks out
+      # over it: an earlier release's files would be published with this one.
+      - name: Clear earlier artifacts
+        shell: bash
+        run: rm -rf artifacts
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -123,12 +129,17 @@ jobs:
           MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
+          # The binary and its alias config stay in this job's temp directory:
+          # a self-hosted runner's HOME is a desktop user's, with its own `mc`
+          # and its own aliases.
+          bin="$RUNNER_TEMP/mc-bin"
+          mkdir -p "$bin"
           curl -fsSL \
             "https://github.com/minio/mc/releases/download/${MC_RELEASE}/mc.linux-amd64.${MC_RELEASE}" \
-            -o "$HOME/.local/bin/mc"
-          chmod +x "$HOME/.local/bin/mc"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            -o "$bin/mc"
+          chmod +x "$bin/mc"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "MC_CONFIG_DIR=$RUNNER_TEMP/mc-config" >> "$GITHUB_ENV"
 
       - name: Publish artifacts to CDN and register manifests
         if: inputs.update_service_url != '' && inputs.minio_endpoint != ''
@@ -207,7 +218,7 @@ jobs:
             download_url="${cdn_base}/${key}"
 
             echo "Publishing manifest: product=$PRODUCT channel=$channel platform=$platform version=$version components=$components_json"
-            status="$(curl -sS -o /tmp/manifest-resp.json -w '%{http_code}' \
+            status="$(curl -sS -o "$RUNNER_TEMP/manifest-resp.json" -w '%{http_code}' \
               -X PUT "${base}/v1/${PRODUCT}/updates/manifests/${channel}/${platform}" \
               -H "X-Update-Admin-Token: ${UPDATE_ADMIN_TOKEN}" \
               -H "Content-Type: application/json" \
@@ -220,7 +231,7 @@ jobs:
                 '{version: $version, sha256: $sha256, file_name: $file_name, download_url: $download_url, components: $components}')")"
             if [[ "$status" -lt 200 || "$status" -ge 300 ]]; then
               echo "::error::manifest upsert for $platform failed (HTTP $status)"
-              cat /tmp/manifest-resp.json
+              cat "$RUNNER_TEMP/manifest-resp.json"
               exit 1
             fi
           done

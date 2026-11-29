@@ -60,7 +60,7 @@ on:
 
 jobs:
   quality:
-    runs-on: [self-hosted, Linux, X64, ci-apt]
+    runs-on: [self-hosted, Linux, X64, ci-heavy]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -76,19 +76,55 @@ jobs:
           submodules: ${{ inputs.submodules }}
           token: ${{ secrets.GH_PAT || github.token }}
 
+      # The runners have no sudo: apt runs only when a package is missing,
+      # and then fails naming what the runner host has to install.
       - name: Install system dependencies
         shell: bash
+        env:
+          APT_PACKAGES: ${{ inputs.apt_packages }}
         run: |
           set -euo pipefail
-          packages="build-essential pkg-config libssl-dev ${{ inputs.apt_packages }}"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends $packages
+          missing=()
+          for package in build-essential pkg-config libssl-dev $APT_PACKAGES; do
+            dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' || missing+=("$package")
+          done
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "System dependencies are present."
+            exit 0
+          fi
+          if [[ "$(id -u)" -eq 0 ]]; then
+            apt-get update
+            apt-get install -y --no-install-recommends "${missing[@]}"
+          elif sudo -n true >/dev/null 2>&1; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends "${missing[@]}"
+          else
+            echo "::error::Missing on the runner host, and no passwordless sudo to install them: ${missing[*]}"
+            exit 1
+          fi
 
+      # Installed and selected for this job only, never with `rustup default`
+      # (what the toolchain action runs): a self-hosted runner shares rustup
+      # with its desktop user, whose default toolchain must not move.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ inputs.rust_toolchain }}
-          components: rustfmt, clippy${{ inputs.rust_components != '' && format(', {0}', inputs.rust_components) || '' }}
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ inputs.rust_toolchain }}
+          COMPONENTS: rustfmt,clippy${{ inputs.rust_components != '' && format(',{0}', inputs.rust_components) || '' }}
+        run: |
+          set -euo pipefail
+          args=(--profile minimal)
+          IFS=',' read -ra components <<< "$COMPONENTS"
+          for component in "${components[@]}"; do
+            component="${component// /}"
+            [[ -n "$component" ]] && args+=(--component "$component")
+          done
+          rustup toolchain install "$TOOLCHAIN" "${args[@]}"
+          # A rust-toolchain file outranks a default, as it did when the
+          # action set one; only a repository without one gets the input.
+          if [[ ! -f rust-toolchain.toml && ! -f rust-toolchain ]]; then
+            echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          fi
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
