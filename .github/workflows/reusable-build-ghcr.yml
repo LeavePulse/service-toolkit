@@ -36,6 +36,38 @@ on:
         required: false
         type: boolean
         default: false
+      ci_read_app_repositories:
+        description: >- # pragma: allowlist secret
+          Comma-separated repositories of the organisation the build has to
+          read, for a service whose private dependency GH_PAT does not reach.
+          When set, the read-only CI App mints a token for these repositories
+          alone, with contents:read, and the image build gets it as the build
+          secret `ci_read_token`; `lp-sync-contract` reads with it too. Empty
+          leaves the build exactly as it was: GH_PAT or the repository token.
+        required: false
+        type: string
+        default: ""
+      ci_read_app_client_id:
+        description: >-
+          Client id of the read-only CI App, usually
+          `vars.CI_READ_APP_CLIENT_ID`. Required with
+          ci_read_app_repositories.
+        required: false
+        type: string
+        default: ""
+    # Declared so the workflow names every secret it reads; a caller with
+    # `secrets: inherit` passes both, and neither is required.
+    secrets:
+      GH_PAT:
+        description: >-
+          Organisation token for the checkout, the registry and the build, on
+          the repositories it is selected for; the repository token otherwise.
+        required: false
+      CI_READ_APP_KEY:
+        description: >- # pragma: allowlist secret
+          Private key of the read-only CI App. Required with
+          ci_read_app_repositories; `secrets: inherit` passes it.
+        required: false
 
 env:
   REGISTRY: ghcr.io
@@ -77,6 +109,19 @@ jobs:
             exit 1
           fi
 
+      # No fallback: a caller that asked for the App fails here when its
+      # credential is missing, not later as "Repository not found".
+      - name: Mint a read-only token for the private dependencies
+        if: inputs.ci_read_app_repositories != ''
+        id: ci-read
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ inputs.ci_read_app_client_id }}
+          private-key: ${{ secrets.CI_READ_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.ci_read_app_repositories }}
+          permission-contents: read
+
       # Generated here, not inside the image: a pinned contract may live in a
       # private repository, and the checkout already holds the token that reads
       # it, so the Docker build gets the generated code in its context and no
@@ -97,7 +142,7 @@ jobs:
         if: inputs.generate_grpc
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          GH_TOKEN: ${{ steps.ci-read.outputs.token || secrets.GH_PAT || github.token }}
         run: |
           set -euo pipefail
           export GIT_CONFIG_COUNT=1
@@ -190,5 +235,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ steps.image.outputs.cache_scope }}
           cache-to: type=gha,scope=${{ steps.image.outputs.cache_scope }},mode=min,ignore-error=true
+          # The second line is empty, and dropped, unless the caller asked for
+          # the CI App token.
           secrets: | # pragma: allowlist secret
             github_token=${{ secrets.GH_PAT || github.token }}
+            ${{ steps.ci-read.outputs.token && format('ci_read_token={0}', steps.ci-read.outputs.token) || '' }}
