@@ -88,6 +88,11 @@ jobs:
         if: inputs.generate_grpc
         uses: astral-sh/setup-uv@v6
 
+      # The rewrite lives in this step's environment, which git and every
+      # process uv starts inherit, never in a config file: a self-hosted runner
+      # shares its user's ~/.gitconfig with every later job and with the
+      # desktop session, and a rewrite to a token that is revoked when the job
+      # ends would outrank every other credential for github.com there.
       - name: Generate gRPC code
         if: inputs.generate_grpc
         shell: bash
@@ -95,7 +100,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
         run: |
           set -euo pipefail
-          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="url.https://x-access-token:${GH_TOKEN}@github.com/.insteadOf"
+          export GIT_CONFIG_VALUE_0="https://github.com/"
           uv run --frozen lp-sync-contract
           uv run --frozen lp-generate-grpc
 
