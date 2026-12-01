@@ -167,3 +167,27 @@ timeout_setting = "settings.timeout_seconds"
     assert target.proto_package == "noargs.generated.v1"
     assert target.out_dir == tmp_path / "generated"
     assert target.channel_key_prefix == "noargs.service"
+
+
+def test_run_protoc_resolves_well_known_imports(tmp_path: Path) -> None:
+    """A contract importing protoc's own types compiles, as with protoc itself.
+
+    ``python -m grpc_tools.protoc`` puts the bundled well-known protos on the
+    include path; ``protoc.main`` does not, so the generator has to.
+    """
+    pytest.importorskip("grpc_tools")
+    proto_dir = tmp_path / "proto"
+    out_dir = tmp_path / "out"
+    source = proto_dir / "leavepulse/opts/v1/opts.proto"
+    source.parent.mkdir(parents=True)
+    out_dir.mkdir()
+    source.write_text(
+        'syntax = "proto3";\n'
+        "package leavepulse.opts.v1;\n"
+        'import "google/protobuf/descriptor.proto";\n'
+        "extend google.protobuf.ServiceOptions { string owner = 52999; }\n"
+    )
+
+    _run_protoc(proto_dir=proto_dir, out_dir=out_dir, proto_files=[str(source)])
+
+    assert (out_dir / "leavepulse/opts/v1/opts_pb2.py").is_file()

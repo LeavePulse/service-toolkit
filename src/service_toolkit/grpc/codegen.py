@@ -69,6 +69,7 @@ import tomllib
 from dataclasses import dataclass
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
+from importlib import resources
 from typing import Any
 
 from service_toolkit.grpc import imported
@@ -140,10 +141,17 @@ def _run_protoc(
         )
         raise SystemExit(msg) from exc
 
+    # protoc's own well-known types (google/protobuf/descriptor.proto,
+    # timestamp.proto, ...) ship inside grpc_tools. `python -m grpc_tools.protoc`
+    # adds them to the include path; calling `protoc.main` directly does not, so
+    # a contract importing one would fail with "File not found". Listed last, so
+    # a contract's own tree always wins.
+    well_known = resources.files("grpc_tools") / "_proto"
     args = [
         "grpc_tools.protoc",
         f"--proto_path={proto_dir}",
         *(f"--proto_path={extra}" for extra in extra_proto_dirs),
+        f"--proto_path={well_known}",
         f"--python_out={out_dir}",
         f"--grpc_python_out={out_dir}",
         f"--pyi_out={out_dir}",
