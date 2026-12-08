@@ -37,6 +37,7 @@ class DatabaseSettings(BaseSettings):
             f"@{self.host}:{self.port}/{self.name}"
         )
 
+
 class InternalSettings(BaseSettings):
     """Internal service-to-service authentication.
 
@@ -46,12 +47,14 @@ class InternalSettings(BaseSettings):
     names the callers this service tells apart, each by its own secret
     (``INTERNAL_CALLER_TOKENS='{"control-service": "..."}'``), for the methods
     its ``CallerPolicy`` lists; see :mod:`service_toolkit.grpc.authorization`.
+    A name may map to a list of secrets (``{"panel-api": ["new", "old"]}``),
+    each naming that caller, so a secret rotates without a gap.
     The variable's name carries ``TOKEN``, so the control-plane stores and shows
     it as a secret.
     """
 
     token: str | None = None
-    caller_tokens: dict[str, str] = field(default_factory=dict)
+    caller_tokens: dict[str, str | list[str]] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         """Structure only: whether a token is set and which callers are

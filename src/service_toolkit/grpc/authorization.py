@@ -40,7 +40,7 @@ import enum
 import hmac
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -100,30 +100,48 @@ class CallerPolicyError(ValueError):
 
 
 class CallerCredentials:
-    """The callers a service knows, each by its own secret.
+    """The callers a service knows, each by its own secrets.
 
-    Names are lowercase service names. Every secret is non-empty and no two
-    callers share one, or a presented secret would name two callers.
+    Names are lowercase service names. A name maps to one secret or to a list
+    of them, so a caller's secret rotates without a gap: the new one is added
+    beside the old, the caller switches, the old one is dropped. Every secret
+    is a non-empty string without surrounding blanks, a list holds at least
+    one, and no secret appears twice, or a presented secret would name two
+    callers.
     """
 
     __slots__ = ("_entries",)
 
-    def __init__(self, secrets: Mapping[str, str]) -> None:
+    def __init__(self, secrets: Mapping[str, str | Sequence[str]]) -> None:
         entries: list[tuple[str, bytes]] = []
         seen: dict[bytes, str] = {}
-        for name, secret in secrets.items():
+        for name, value in secrets.items():
             if not _CALLER_NAME.fullmatch(name):
                 msg = f"caller name {name!r} is not a lowercase service name"
                 raise CallerPolicyError(msg)
-            if not secret or secret != secret.strip():
-                msg = f"caller {name!r} has an empty or blank-padded secret"
+            listed = [value] if isinstance(value, str) else list(value)
+            if not listed:
+                msg = f"caller {name!r} has no secret"
                 raise CallerPolicyError(msg)
-            encoded = secret.encode()
-            if encoded in seen:
-                msg = f"callers {seen[encoded]!r} and {name!r} share one secret"
-                raise CallerPolicyError(msg)
-            seen[encoded] = name
-            entries.append((name, encoded))
+            for secret in listed:
+                if (
+                    not isinstance(secret, str)
+                    or not secret
+                    or secret != secret.strip()
+                ):
+                    msg = f"caller {name!r} has an empty or blank-padded secret"
+                    raise CallerPolicyError(msg)
+                encoded = secret.encode()
+                if encoded in seen:
+                    other = seen[encoded]
+                    msg = (
+                        f"caller {name!r} lists one secret twice"
+                        if other == name
+                        else f"callers {other!r} and {name!r} share one secret"
+                    )
+                    raise CallerPolicyError(msg)
+                seen[encoded] = name
+                entries.append((name, encoded))
         self._entries = tuple(entries)
 
     @property
@@ -137,11 +155,13 @@ class CallerCredentials:
         the time taken does not say which entry matched or how far it got.
         """
         candidate = (presented or "").encode()
-        found: str | None = None
-        for name, secret in self._entries:
-            if hmac.compare_digest(candidate, secret):
-                found = name
-        return CallerIdentity(found) if found is not None else None
+        matches = [
+            hmac.compare_digest(candidate, secret) for _, secret in self._entries
+        ]
+        found = [
+            name for (name, _), hit in zip(self._entries, matches, strict=True) if hit
+        ]
+        return CallerIdentity(found[0]) if found else None
 
     def __repr__(self) -> str:
         return f"CallerCredentials(callers={sorted(self.names)!r})"

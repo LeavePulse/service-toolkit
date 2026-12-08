@@ -83,10 +83,11 @@ def test_resolution_compares_every_secret_without_stopping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     compared: list[bytes] = []
+    compare = hmac.compare_digest
 
     def counting(a: bytes, b: bytes) -> bool:
         compared.append(b)
-        return hmac.compare_digest(a, b)
+        return compare(a, b)
 
     callers = CallerCredentials(
         {"panel-api": ["new", "old"], "control-service": ["c1", "c2"]}
