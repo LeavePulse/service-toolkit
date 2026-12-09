@@ -210,7 +210,7 @@ async def test_a_failing_provider_keeps_the_last_good_certificate(
         assert not await _admitted(port, _client(old_ca))
         assert _failures(port) >= 1
         assert any(
-            "secret store unreachable" in r.getMessage() or r.exc_info
+            r.exc_info and "secret store unreachable" in str(r.exc_info[1])
             for r in caplog.records
         )
     finally:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import grpc
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
+from prometheus_client import Counter
 
 from .health import HealthServicer
 
@@ -25,6 +26,13 @@ _SERVER: grpc.aio.Server | None = None
 #: Each created server's health servicer, keyed by the server's identity, so
 #: stopping the server can report NOT_SERVING first.
 _HEALTH: dict[int, HealthServicer] = {}
+
+_TLS_RELOAD_FAILURES = Counter(
+    "leavepulse_grpc_server_tls_reload_failures_total",
+    "Times a server's certificate provider failed or gave unusable material; "
+    "the last good material stayed served",
+    ["port"],
+)
 
 
 class ServerCertificate(NamedTuple):
@@ -112,6 +120,79 @@ def peer_certificate_pem(context: object) -> str:
     return first.decode() if isinstance(first, bytes) else str(first)
 
 
+def _certificate_config(
+    material: ServerCertificate,
+) -> grpc.ServerCertificateConfiguration:
+    return grpc.ssl_server_certificate_configuration(
+        [(material.private_key, material.certificate)],
+        root_certificates=material.client_ca,
+    )
+
+
+def _certificate_fetcher(
+    provider: CertificateProvider, initial: ServerCertificate, *, port: int
+) -> Callable[[], grpc.ServerCertificateConfiguration | None]:
+    """The callback gRPC calls before each handshake, around *provider*.
+
+    Returns None (keep serving the current configuration) when the material is
+    unchanged, so an unchanged certificate is not rebuilt per connection; and
+    when the provider fails or hands back material the server cannot serve, so
+    a broken renewal leaves the last good certificate in place instead of
+    refusing every new caller. Such a failure is logged and counted, never
+    raised: an exception here would surface in gRPC's thread, not in the
+    consumer's code.
+    """
+    client_auth = initial.client_ca is not None
+    last_good = initial
+
+    def fetch() -> grpc.ServerCertificateConfiguration | None:
+        nonlocal last_good
+        try:
+            material = provider()
+            if not material.certificate or not material.private_key:
+                msg = "the provider returned no certificate or no key"
+                raise ValueError(msg)
+            if client_auth and material.client_ca is None:
+                # Client auth is fixed when the port opens; material with no CA
+                # would refuse every caller rather than serve without auth.
+                msg = "the provider returned no client CA for a port that demands one"
+                raise ValueError(msg)
+            if material == last_good:
+                return None
+            config = _certificate_config(material)
+        except Exception:
+            _TLS_RELOAD_FAILURES.labels(port=str(port)).inc()
+            logger.exception(
+                "gRPC port %d: certificate provider failed; serving the last good certificate",
+                port,
+            )
+            return None
+        last_good = material
+        return config
+
+    return fetch
+
+
+def _server_credentials(tls: ServerTls, *, port: int) -> grpc.ServerCredentials:
+    # Demanded, not merely accepted. Optional client auth means a caller
+    # without a certificate still gets through, so every servicer would have
+    # to check for one and the guarantee would be whatever the least careful
+    # of them does.
+    require_client_auth = tls.client_ca is not None
+    if tls.certificate_provider is None:
+        return grpc.ssl_server_credentials(
+            [(tls.private_key, tls.certificate)],
+            root_certificates=tls.client_ca,
+            require_client_auth=require_client_auth,
+        )
+    initial = ServerCertificate(tls.certificate, tls.private_key, tls.client_ca)
+    return grpc.dynamic_ssl_server_credentials(
+        _certificate_config(initial),
+        _certificate_fetcher(tls.certificate_provider, initial, port=port),
+        require_client_authentication=require_client_auth,
+    )
+
+
 def create_grpc_server(
     *,
     port: int = 50051,
@@ -126,7 +207,10 @@ def create_grpc_server(
 
     *tls* serves the port over TLS, and demands a client certificate when it
     carries a ``client_ca``. None keeps the plaintext port, which is what every
-    caller had before this existed.
+    caller had before this existed. With a ``certificate_provider`` the port
+    asks it for the current material before every new handshake, so a renewed
+    certificate or CA is served without a restart; connections already open
+    keep the material they were made with.
     """
     global _SERVER  # noqa: PLW0603
 
@@ -140,18 +224,7 @@ def create_grpc_server(
     if tls is None:
         server.add_insecure_port(f"[::]:{port}")
     else:
-        server.add_secure_port(
-            f"[::]:{port}",
-            grpc.ssl_server_credentials(
-                [(tls.private_key, tls.certificate)],
-                root_certificates=tls.client_ca,
-                # Demanded, not merely accepted. Optional client auth means a
-                # caller without a certificate still gets through, so every
-                # servicer would have to check for one and the guarantee would
-                # be whatever the least careful of them does.
-                require_client_auth=tls.client_ca is not None,
-            ),
-        )
+        server.add_secure_port(f"[::]:{port}", _server_credentials(tls, port=port))
 
     # Health check: this package's asyncio servicer (see .health for why not
     # grpc_health's). "" is SERVING from construction, each named service here.
