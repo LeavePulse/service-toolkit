@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import datetime as dt
 import socket
+from typing import Any
 
 import grpc
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
 
 from service_toolkit.grpc import ServerTls, create_grpc_server, peer_certificate_pem
@@ -29,11 +30,13 @@ from service_toolkit.grpc import ServerTls, create_grpc_server, peer_certificate
 def _pair(
     common_name: str,
     *,
-    issuer: tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None = None,
+    issuer: tuple[x509.Certificate, Any] | None = None,
     ca: bool = False,
-) -> tuple[x509.Certificate, ec.EllipticCurvePrivateKey]:
-    """A certificate and its key, self-signed or signed by *issuer*."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    key: ec.EllipticCurvePrivateKey | ed25519.Ed25519PrivateKey | None = None,
+) -> tuple[x509.Certificate, Any]:
+    """A certificate and its key (P-256 unless *key* is given), self-signed or
+    signed by *issuer*."""
+    key = key or ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     issuer_cert, issuer_key = issuer or (None, key)
     now = dt.datetime.now(dt.UTC)
@@ -51,14 +54,18 @@ def _pair(
         builder = builder.add_extension(
             x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False
         )
-    return builder.sign(issuer_key, algorithm=hashes.SHA256()), key
+    # Ed25519 signs without a separate digest; passing one is an error.
+    digest = (
+        None if isinstance(issuer_key, ed25519.Ed25519PrivateKey) else hashes.SHA256()
+    )
+    return builder.sign(issuer_key, algorithm=digest), key
 
 
 def _pem(certificate: x509.Certificate) -> bytes:
     return certificate.public_bytes(serialization.Encoding.PEM)
 
 
-def _key_pem(key: ec.EllipticCurvePrivateKey) -> bytes:
+def _key_pem(key: Any) -> bytes:
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,

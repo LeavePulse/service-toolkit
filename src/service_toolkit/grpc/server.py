@@ -27,6 +27,28 @@ _SERVER: grpc.aio.Server | None = None
 _HEALTH: dict[int, HealthServicer] = {}
 
 
+class ServerCertificate(NamedTuple):
+    """The material a server presents and checks callers against, at one time.
+
+    What a :data:`CertificateProvider` hands back: the server's chain, its key,
+    and the CA client certificates must be signed by. All three together, so a
+    renewal that also rotates the CA is one swap and never half of one.
+    """
+
+    #: The server's own certificate chain, PEM.
+    certificate: bytes
+    #: Its private key, PEM.
+    private_key: bytes
+    #: CA that client certificates must be signed by.
+    client_ca: bytes | None = None
+
+
+#: Returns the material to serve now. Called before EVERY new TLS handshake,
+#: from gRPC's own thread, so it must be cheap and must not block: return what
+#: the consumer keeps in memory and swaps when it renews, never read a store.
+CertificateProvider = Callable[[], ServerCertificate]
+
+
 class ServerTls(NamedTuple):
     """What a service needs to serve gRPC over TLS, and to demand it back.
 
@@ -55,6 +77,9 @@ class ServerTls(NamedTuple):
     #: CA that client certificates must be signed by. None serves TLS without
     #: asking the caller for one.
     client_ca: bytes | None = None
+    #: Where renewed material comes from. None serves the fields above for the
+    #: life of the process, exactly as before this existed.
+    certificate_provider: CertificateProvider | None = None
 
 
 def peer_certificate_pem(context: object) -> str:
