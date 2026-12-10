@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+import os
+import ssl
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import grpc
@@ -87,6 +90,19 @@ class ServerTls(NamedTuple):
     client_ca: bytes | None = None
     #: Where renewed material comes from. None serves the fields above for the
     #: life of the process, exactly as before this existed.
+    #:
+    #: It runs before every new handshake, on gRPC's own thread, and that
+    #: handshake waits for it: it must return material already in memory and
+    #: never block (a provider taking 1 s made four concurrent handshakes take
+    #: 5 s). Material it returns that cannot be served is refused, counted in
+    #: ``leavepulse_grpc_server_tls_reload_failures_total``, and the last good
+    #: material stays served. Whether the port demands client certificates is
+    #: fixed by ``client_ca`` here at bind time; the provider cannot change it.
+    #:
+    #: Within that mode the provider fully controls which CA client
+    #: certificates are checked against, with no pinning to the CA given here:
+    #: whoever can change what it returns decides who may call. Its material
+    #: must come from a source as trusted as this process's own key.
     certificate_provider: CertificateProvider | None = None
 
 
@@ -129,6 +145,56 @@ def _certificate_config(
     )
 
 
+def _check_usable(material: ServerCertificate, *, client_auth: bool) -> None:
+    """Raise unless gRPC can serve *material* on a port of this client-auth mode.
+
+    Checked here because gRPC checks it only inside its own handshake, where a
+    bad certificate, a key that is not the certificate's, or an unreadable CA
+    fails that connection and leaves no trace the toolkit can count.
+    """
+    if not material.certificate or not material.private_key:
+        msg = "the provider returned no certificate or no key"
+        raise ValueError(msg)
+    if client_auth and not material.client_ca:
+        # Client auth is fixed when the port opens; material with no CA would
+        # refuse every caller rather than serve without auth.
+        msg = "the provider returned no client CA for a port that demands one"
+        raise ValueError(msg)
+    if not client_auth and material.client_ca:
+        # The same fixed mode the other way: the CA could never be enforced,
+        # so accepting it would only let the operator believe callers are checked.
+        msg = (
+            "the provider returned a client CA for a port opened without client "
+            "auth; demanding client certificates needs a restart with a client_ca"
+        )
+        raise ValueError(msg)
+    # OpenSSL from the standard library rather than ``cryptography``, which
+    # is only a test dependency here: loading the pair is what proves the
+    # chain parses and the key is the leaf's.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with _in_memory(material.certificate) as chain, _in_memory(material.private_key) as key:
+        context.load_cert_chain(chain, key)
+    if material.client_ca:
+        context.load_verify_locations(cadata=material.client_ca.decode("ascii"))
+
+
+@contextmanager
+def _in_memory(data: bytes) -> Iterator[str]:
+    """A path that reads *data*, for ``ssl`` APIs that only take paths.
+
+    An anonymous memory file, so a private key never lands on a filesystem
+    where another process could find it.
+    """
+    fd = os.memfd_create("leavepulse-grpc-tls", os.MFD_CLOEXEC)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        yield f"/proc/self/fd/{fd}"
+    finally:
+        os.close(fd)
+
+
 def _certificate_fetcher(
     provider: CertificateProvider, initial: ServerCertificate, *, port: int
 ) -> Callable[[], grpc.ServerCertificateConfiguration | None]:
@@ -149,16 +215,9 @@ def _certificate_fetcher(
         nonlocal last_good
         try:
             material = provider()
-            if not material.certificate or not material.private_key:
-                msg = "the provider returned no certificate or no key"
-                raise ValueError(msg)
-            if client_auth and material.client_ca is None:
-                # Client auth is fixed when the port opens; material with no CA
-                # would refuse every caller rather than serve without auth.
-                msg = "the provider returned no client CA for a port that demands one"
-                raise ValueError(msg)
             if material == last_good:
                 return None
+            _check_usable(material, client_auth=client_auth)
             config = _certificate_config(material)
         except Exception:
             _TLS_RELOAD_FAILURES.labels(port=str(port)).inc()
