@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
+from collections.abc import Callable
 from pathlib import Path
 
 import grpc
@@ -287,5 +288,78 @@ async def test_an_ed25519_client_leaf_is_refused_by_grpc_python() -> None:
             certificate_chain=_pem(cert),
         )
         assert not await _admitted(port, ed25519_client)
+    finally:
+        await server.stop(grace=0)
+
+
+def _anonymous(ca: tuple) -> grpc.ChannelCredentials:
+    """A caller trusting *ca* that presents no certificate of its own."""
+    return grpc.ssl_channel_credentials(root_certificates=_pem(ca[0]))
+
+
+def _with_empty_client_ca(ca: tuple) -> ServerCertificate:
+    return _material(ca)._replace(client_ca=b"")
+
+
+def _with_a_foreign_key(ca: tuple) -> ServerCertificate:
+    return _material(ca)._replace(private_key=_material(ca).private_key)
+
+
+def _with_a_garbage_certificate(ca: tuple) -> ServerCertificate:
+    return _material(ca)._replace(certificate=b"not a pem")
+
+
+def _with_a_garbage_client_ca(ca: tuple) -> ServerCertificate:
+    return _material(ca)._replace(
+        client_ca=b"-----BEGIN CERTIFICATE-----\nZZZ\n-----END CERTIFICATE-----\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [
+        _with_empty_client_ca,
+        _with_a_foreign_key,
+        _with_a_garbage_certificate,
+        _with_a_garbage_client_ca,
+    ],
+)
+@pytest.mark.asyncio
+async def test_unusable_material_is_refused_counted_and_the_last_good_presented(
+    unusable: Callable[[tuple], ServerCertificate], tmp_path: Path
+) -> None:
+    """Material gRPC would only reject inside its own handshake is checked
+    before it is accepted, so the failure is counted and the last good leaf
+    stays presented instead of every new caller being turned away unrecorded."""
+    ca = _pair("CA", ca=True)
+    good = _material(ca)
+    holder = _Holder(good)
+    port = _free_port()
+    server = await _serve_dynamic(port, holder)
+    try:
+        holder.current = unusable(ca)
+
+        assert await _presented_leaf(port, ca, tmp_path) == _der(good)
+        assert await _admitted(port, _client(ca))
+        assert not await _admitted(port, _anonymous(ca))
+        assert _failures(port) >= 1
+    finally:
+        await server.stop(grace=0)
+
+
+@pytest.mark.asyncio
+async def test_a_client_ca_on_a_port_opened_without_client_auth_is_refused() -> None:
+    """Client auth is fixed when the port opens: a CA the provider adds later
+    could never be enforced, so it is refused and counted, not silently
+    ignored while the operator believes callers are being checked."""
+    ca = _pair("CA", ca=True)
+    holder = _Holder(_material(ca)._replace(client_ca=None))
+    port = _free_port()
+    server = await _serve_dynamic(port, holder)
+    try:
+        holder.current = _material(ca)
+
+        assert await _admitted(port, _anonymous(ca))
+        assert _failures(port) >= 1
     finally:
         await server.stop(grace=0)
