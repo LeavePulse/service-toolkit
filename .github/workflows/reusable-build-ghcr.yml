@@ -84,6 +84,26 @@ jobs:
       packages: write
 
     steps:
+      # First, before anything writes configuration: a self-hosted runner runs
+      # as a desktop user, whose ~/.docker/config.json and ~/.gitconfig every
+      # job would otherwise share. The registry login's post step runs
+      # `docker logout`, which emptied that user's `auths` after every build
+      # and signed the desktop session out of ghcr.io; the buildx builders
+      # landed in its ~/.docker/buildx as well. Pointed here, the login, the
+      # push, the builder and any git config live in the job's temp
+      # directory, which the runner empties when the job ends. In GITHUB_ENV,
+      # not a step's env, so the actions' post steps see it too.
+      - name: Keep docker and git config out of the runner user's home
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/docker"
+          : > "$RUNNER_TEMP/gitconfig"
+          {
+            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
+            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig"
+          } >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
