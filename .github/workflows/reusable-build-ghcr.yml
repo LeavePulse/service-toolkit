@@ -93,23 +93,32 @@ jobs:
       # push, the builder and any git config live in the job's temp
       # directory, which the runner empties when the job ends. In GITHUB_ENV,
       # not a step's env, so the actions' post steps see it too.
-      - name: Keep docker and git config out of the runner user's home
+      - name: Keep docker config out of the runner user's home
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/docker"
-          : > "$RUNNER_TEMP/gitconfig"
-          {
-            echo "DOCKER_CONFIG=$RUNNER_TEMP/docker"
-            echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig"
-          } >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
 
+      # The checkout runs before GIT_CONFIG_GLOBAL is set. With submodules it
+      # authenticates through a temporary HOME whose .gitconfig it writes with
+      # `git config --global` and then edits in place; a GIT_CONFIG_GLOBAL set
+      # earlier sends that write to another file, and the checkout fails with
+      # "Unable to replace auth placeholder". It writes nothing to the runner
+      # user's ~/.gitconfig either way: the temporary HOME is its own.
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
           submodules: recursive
           token: ${{ secrets.GH_PAT || github.token }}
+
+      - name: Keep git config out of the runner user's home
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
 
       - name: Validate Docker inputs
         shell: bash
