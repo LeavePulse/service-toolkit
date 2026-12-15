@@ -237,7 +237,7 @@ def cost_usd(
         + tokens.cache_write_5m * price.cache_write_5m
         + tokens.cache_write_1h * price.cache_write_1h
     )
-    return round(total * factor / MTOK, 6)
+    return total * factor / MTOK
 
 
 def _factor(usage: Usage) -> float:
@@ -281,4 +281,4 @@ def message_cost(message: Message) -> float | None:
         if cost is None:
             return None
         total += cost
-    return round(total, 6)
+    return total

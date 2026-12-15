@@ -120,10 +120,10 @@ def test_haiku_charges_its_long_prompt_rate_over_100k_prompt_tokens() -> None:
     short = Tokens(input=60_000, cache_read=40_000, output=1_000)
     long = Tokens(input=60_000, cache_read=40_001, output=1_000)
     assert cost_usd(short, "haiku") == pytest.approx(
-        (60_000 * 0.10 + 40_000 * 0.01 + 1_000 * 0.50) / M, abs=1e-6
+        (60_000 * 0.10 + 40_000 * 0.01 + 1_000 * 0.50) / M
     )
     assert cost_usd(long, "haiku") == pytest.approx(
-        (60_000 * 0.50 + 40_001 * 0.05 + 1_000 * 2.50) / M, abs=1e-6
+        (60_000 * 0.50 + 40_001 * 0.05 + 1_000 * 2.50) / M
     )
 
 
