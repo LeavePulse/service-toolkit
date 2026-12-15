@@ -227,6 +227,23 @@ async def load(server_id: int) -> dict[str, object]:
         )
 ```
 
+Claude API helpers (`service_toolkit.claude`, no SDK dependency) name models by alias,
+price their tokens from the published first-party rates and cost a whole response,
+fallback attempts, compaction, batch, fast mode and US-only inference included:
+
+```python
+from service_toolkit.claude import FALLBACK_BETA, message_cost, resolve
+
+model = resolve(settings.model, default="sonnet")
+message = await client.beta.messages.create(
+    model=model.id,
+    betas=[FALLBACK_BETA] if model.fallback else anthropic.omit,
+    fallbacks="default" if model.fallback else anthropic.omit,
+    ...,
+)
+spent = message_cost(message)
+```
+
 ## Installation
 
 Services depend on the toolkit as a git dependency managed with uv:
