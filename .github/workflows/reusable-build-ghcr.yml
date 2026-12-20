@@ -107,7 +107,7 @@ jobs:
       # "Unable to replace auth placeholder". It writes nothing to the runner
       # user's ~/.gitconfig either way: the temporary HOME is its own.
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 1
           submodules: recursive
