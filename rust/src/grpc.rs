@@ -62,17 +62,15 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// caller's own retry loop run rather than hanging inside `connect`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Lazily connect an insecure channel to `target` (e.g. `http://10.200.0.101:50300`).
-///
-/// `connect_lazy` does not require the endpoint to be reachable at construction
-/// time, matching the Python client's behaviour of building channels eagerly
-/// but dialing on first use.
+/// An endpoint for `target` with the connect cap and the keepalives every
+/// channel of ours carries. A consumer that adds TLS builds on this, so its
+/// channel notices a dead peer exactly as a plain one does.
 ///
 /// Keepalives are on for every channel, not only the streaming ones: a caller
 /// cannot generally tell whether the RPC it is about to make will be long-lived,
 /// and the cost of a ping every 20s on an idle connection is nothing next to
 /// the failure it prevents.
-pub fn build_channel(target: &str) -> Result<Channel, tonic::transport::Error> {
+pub fn endpoint(target: &str) -> Result<Endpoint, tonic::transport::Error> {
     Ok(Endpoint::from_shared(target.to_owned())?
         .connect_timeout(CONNECT_TIMEOUT)
         // On an idle connection too: a command stream that is merely waiting
@@ -80,6 +78,14 @@ pub fn build_channel(target: &str) -> Result<Channel, tonic::transport::Error> {
         // when a silently dead peer must still be noticed.
         .keep_alive_while_idle(true)
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .connect_lazy())
+        .keep_alive_timeout(KEEPALIVE_TIMEOUT))
+}
+
+/// Lazily connect an insecure channel to `target` (e.g. `http://10.200.0.101:50300`).
+///
+/// `connect_lazy` does not require the endpoint to be reachable at construction
+/// time, matching the Python client's behaviour of building channels eagerly
+/// but dialing on first use.
+pub fn build_channel(target: &str) -> Result<Channel, tonic::transport::Error> {
+    Ok(endpoint(target)?.connect_lazy())
 }
