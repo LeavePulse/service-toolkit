@@ -351,6 +351,30 @@ async def test_reconcile_closes_what_a_lost_store_forgot(store: ProblemStore) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold", [0, 30])
+async def test_an_entity_gone_across_a_restart_has_its_problem_closed(store: ProblemStore, hold: int) -> None:
+    # The restart loses reactive's store, and the first pass after it already
+    # calls the entity removed: no rule remembers entering, so none exits.
+    kind = road_home(hold=hold) if hold else road_home()
+    reactor, feed, clock = world(store, kind)
+    await feed.push({"a": {"road_home": False}, "b": {"road_home": False}})
+    clock.now += hold + 1
+    await feed.push({"a": {"road_home": False}, "b": {"road_home": False}})
+    assert len(await store.open_problems()) == 2
+
+    reactor = Reactor(store=MemoryStore(), timers=reactor.timers, clock=clock, jitter=0, reconcile_rate=0)
+    feed = SnapshotFeed(reactor, H)
+    install(reactor, [kind], store)
+    # Before the first pass, and while "b" is merely unseen, nothing is known.
+    assert (await reconcile(reactor, [kind], store)).resolved == 0
+    await feed.push({}, removed=["a"])
+    report = await reconcile(reactor, [kind], store)
+    assert (report.opened, report.resolved) == (0, 1)
+    assert [p.subject_id for p in await store.open_problems()] == ["b"]
+    assert (await reconcile(reactor, [kind], store)).resolved == 0
+
+
+@pytest.mark.asyncio
 async def test_reconcile_opens_what_holds_but_is_missing(store: ProblemStore) -> None:
     kind = road_home()
     reactor, feed, _ = world(store, kind)

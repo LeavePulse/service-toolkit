@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from service_toolkit.reactive import UNKNOWN, ConvergeRule, EdgeRule, EntityRef, Facts, Reactor, Transition
+from service_toolkit.reactive import GONE, UNKNOWN, ConvergeRule, EdgeRule, EntityRef, Facts, Reactor, Transition
 
 from .model import ProblemDetails, ProblemKind
 from .store import ProblemStore
@@ -141,7 +141,10 @@ async def reconcile(
     effect that failed for good, leaves a problem open (or missing) that no
     future edge would fix. A rule with no decision for an entity (no record,
     UNKNOWN so far, or an effect still being retried) is left alone: "not
-    known" never resolves anything. Each subject is handled under the
+    known" never resolves anything. The one exception is an entity its provider
+    says is ``GONE``: it can have left while reactive's store was lost (a
+    restart), so no rule has a record to exit and nothing will ever decide it;
+    its open problem is resolved here. Each subject is handled under the
     reactor's lock for it, so the engine cannot cross it halfway.
 
     A problem that must be opened is phrased from the kind's provider; an
@@ -165,7 +168,11 @@ async def reconcile(
 
 async def _reconcile_one(reactor: Reactor, kind: ProblemKind, store: ProblemStore, entity: EntityRef, report: ReconcileReport) -> None:
     record = await reactor.store.get(kind.rule_name, str(entity))
-    if record is None or not record.decided or record.pending:
+    if record is None or not record.decided:
+        if record is None or not record.pending:
+            await _resolve_gone(reactor, kind, store, entity, report)
+        return
+    if record.pending:
         return
     moment = reactor.clock()
     crossing = f"{kind.rule_name}:{entity}:{record.generation}-{record.epoch}"
@@ -184,3 +191,16 @@ async def _reconcile_one(reactor: Reactor, kind: ProblemKind, store: ProblemStor
         if await store.resolve(kind.kind, entity.id, _at(moment), transition_id):
             report.resolved += 1
             log.warning("problem_reconciled_resolve kind=%s subject=%s", kind.kind, str(entity))
+
+
+async def _resolve_gone(reactor: Reactor, kind: ProblemKind, store: ProblemStore, entity: EntityRef, report: ReconcileReport) -> None:
+    provider = reactor.provider(kind.subject)
+    if provider is None or await provider.facts(entity) is not GONE:
+        return
+    if await store.get_open(kind.kind, entity.id) is None:
+        return
+    moment = reactor.clock()
+    transition_id = f"{kind.rule_name}:{entity}:gone:exit:reconciled@{int(moment * 1000)}"
+    if await store.resolve(kind.kind, entity.id, _at(moment), transition_id):
+        report.resolved += 1
+        log.warning("problem_reconciled_resolve kind=%s subject=%s reason=gone", kind.kind, str(entity))
