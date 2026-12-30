@@ -19,6 +19,16 @@ _GRPC_KEEPALIVE_TIME_MS = 300_000
 _GRPC_KEEPALIVE_TIMEOUT_MS = 10_000
 _GRPC_KEEPALIVE_PERMIT_WITHOUT_CALLS = 0
 _GRPC_MAX_RECEIVE_MESSAGE_LENGTH = 16 * 1024 * 1024
+#: A server that restarts is away for seconds and may come back at another
+#: address: ask for it often, and hold a call until there is a connection.
+#: Nothing of a held call was sent, so this repeats no write.
+_WAIT_FOR_READY_OPTIONS: tuple[tuple[str, int | str], ...] = (
+    ("grpc.service_config", '{"methodConfig":[{"name":[{}],"waitForReady":true}]}'),
+    ("grpc.initial_reconnect_backoff_ms", 100),
+    ("grpc.min_reconnect_backoff_ms", 1_000),
+    ("grpc.max_reconnect_backoff_ms", 1_000),
+    ("grpc.dns_min_time_between_resolutions_ms", 500),
+)
 
 
 class _MultiCallableProxy:
@@ -61,7 +71,7 @@ class _SharedChannelProxy(grpc.aio.Channel):
         target: str,
         token: str | None,
         service_name: str,
-        options: list[tuple[str, int]],
+        options: list[tuple[str, int | str]],
         verified_bearer_handoff: bool = False,
     ) -> None:
         self._key = key
@@ -283,6 +293,7 @@ def build_shared_channel(
     token: str | None = None,
     service_name: str | None = None,
     verified_bearer_handoff: bool = False,
+    wait_for_ready: bool = False,
 ) -> grpc.aio.Channel:
     """Return a process-wide shared async gRPC channel.
 
@@ -295,6 +306,12 @@ def build_shared_channel(
     ``verified_bearer_scope``. Enable it only on the client of the one
     upstream that must act as that user; see
     :class:`~service_toolkit.grpc.jwt_forwarding.VerifiedBearerHandoffClientInterceptor`.
+
+    *wait_for_ready* (default ``False``) holds a call made while the server
+    cannot be reached, up to the call's own timeout, where it is else refused
+    at once: for an upstream whose restart a person should not see. Every call
+    on such a channel needs a timeout; an upstream that stays away answers
+    ``DEADLINE_EXCEEDED`` instead of ``UNAVAILABLE``.
     """
     normalized_key = str(key).strip()
     if not normalized_key:
@@ -311,7 +328,13 @@ def build_shared_channel(
         ".", maxsplit=1
     )[0].replace("_", "-")
     handoff = bool(verified_bearer_handoff)
-    spec = (normalized_target, normalized_token, normalized_service_name, handoff)
+    spec = (
+        normalized_target,
+        normalized_token,
+        normalized_service_name,
+        handoff,
+        wait_for_ready,
+    )
 
     with _CHANNEL_LOCK:
         existing = _SHARED_CHANNELS.get(normalized_key)
@@ -325,11 +348,12 @@ def build_shared_channel(
                 raise RuntimeError(msg)
             return existing
 
-        options = [
+        options: list[tuple[str, int | str]] = [
             ("grpc.keepalive_time_ms", _GRPC_KEEPALIVE_TIME_MS),
             ("grpc.keepalive_timeout_ms", _GRPC_KEEPALIVE_TIMEOUT_MS),
             ("grpc.keepalive_permit_without_calls", _GRPC_KEEPALIVE_PERMIT_WITHOUT_CALLS),
             ("grpc.max_receive_message_length", _GRPC_MAX_RECEIVE_MESSAGE_LENGTH),
+            *(_WAIT_FOR_READY_OPTIONS if wait_for_ready else ()),
         ]
         channel = _SharedChannelProxy(
             key=normalized_key,
